@@ -566,20 +566,43 @@ Error, UINTPTR_MAX is undefined
 //     }
 //   }
 
-#define UPB_LINKARR_ATTR
-
-#define UPB_LINKARR_SENTINEL UPB_RETAIN __attribute__((weak, used))
-
+#define UPB_LINKARR_SENTINEL
 #if defined(__ELF__) || defined(__wasm__)
 
 #define UPB_LINKARR_APPEND(name) \
-  __attribute__((                \
-      section("linkarr_" #name))) UPB_LINKARR_ATTR UPB_NO_SANITIZE_ADDRESS
-#define UPB_LINKARR_DECLARE(name, type) \
-  extern type __start_linkarr_##name;   \
-  extern type __stop_linkarr_##name;    \
-  UPB_LINKARR_APPEND(name)              \
-  UPB_LINKARR_SENTINEL type UPB_linkarr_internal_empty_##name[1]
+  __attribute__((section("linkarr_" #name))) UPB_NO_SANITIZE_ADDRESS
+#define UPB_LINKARR_DECLARE(name, type)                                      \
+  extern type __start_linkarr_##name;                                        \
+  extern type __stop_linkarr_##name;                                         \
+                                                                             \
+  /* This function defines a sentinel symbol that is used to ensure that the \
+   * linker symbols __start_linkarr_##name and __stop_linkarr_##name are     \
+   * defined even if no (real) elements are added to the linkarr.            \
+   *                                                                         \
+   * We unfortunately have to use inline assembly here because GCC will      \
+   * refuse to create multiple sections with the same name and different     \
+   * flags: https://github.com/protocolbuffers/protobuf/issues/26385         \
+   *                                                                         \
+   * We have to use a function wrapper in order to propagate `sizeof(type)`  \
+   * into the assembly (globally-scoped asm() blocks can't access values,    \
+   * even constant expressions).                                             \
+   */                                                                        \
+  /* clang-format off */                                                     \
+  static __attribute__((used)) void upb_linkarr_wrapper_##name(void) {       \
+    __asm__ volatile (                                                       \
+        ".pushsection linkarr_" #name ",\"awR\",@progbits,unique,1\n\t"      \
+        ".p2align 8\n\t"                                                     \
+        ".weak UPB_linkarr_internal_anchor_" #name "\n\t"                    \
+        ".type UPB_linkarr_internal_anchor_" #name ", @object\n\t"           \
+        "UPB_linkarr_internal_anchor_" #name ":\n\t"                         \
+        ".fill %c[size], 1, 0\n\t"                                           \
+        ".size UPB_linkarr_internal_anchor_" #name ", %c[size]\n\t"          \
+        ".popsection"                                                        \
+        :                                                                    \
+        : [size] "n" (sizeof(type))                                          \
+    );                                                                       \
+  }
+/* clang-format on */
 #define UPB_LINKARR_START(name) (&__start_linkarr_##name)
 #define UPB_LINKARR_STOP(name) (&__stop_linkarr_##name)
 
@@ -587,8 +610,7 @@ Error, UINTPTR_MAX is undefined
 
 /* As described in: https://stackoverflow.com/a/22366882 */
 #define UPB_LINKARR_APPEND(name) \
-  __attribute__((                \
-      section("__DATA,__la_" #name))) UPB_LINKARR_ATTR UPB_NO_SANITIZE_ADDRESS
+  __attribute__((section("__DATA,__la_" #name))) UPB_NO_SANITIZE_ADDRESS
 #define UPB_LINKARR_DECLARE(name, type)     \
   extern type __start_linkarr_##name __asm( \
       "section$start$__DATA$__la_" #name);  \
@@ -596,7 +618,7 @@ Error, UINTPTR_MAX is undefined
       "section$end$__DATA$"                 \
       "__la_" #name);                       \
   UPB_LINKARR_APPEND(name)                  \
-  UPB_LINKARR_SENTINEL type UPB_linkarr_internal_empty_##name[1]
+  __attribute__((weak, used)) type UPB_linkarr_internal_empty_##name[1]
 #define UPB_LINKARR_START(name) (&__start_linkarr_##name)
 #define UPB_LINKARR_STOP(name) (&__stop_linkarr_##name)
 
