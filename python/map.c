@@ -107,7 +107,9 @@ upb_Map* PyUpb_MapContainer_Reify(PyObject* _self, upb_Map* map,
   } else {
     const upb_FieldDef* f = PyUpb_MapContainer_GetField(self);
     upb_MessageValue msgval = {.map_val = map};
-    PyUpb_Message_SetConcreteSubobj(self->ptr.parent, f, msgval);
+    if (!PyUpb_Message_SetConcreteSubobj(self->ptr.parent, f, msgval)) {
+      return NULL;
+    }
   }
   PyUpb_ObjCache_Add(map, &self->ob_base);
   Py_DECREF(self->ptr.parent);
@@ -131,6 +133,29 @@ upb_Map* PyUpb_MapContainer_EnsureReified(PyObject* _self) {
   return PyUpb_MapContainer_Reify((PyObject*)self, NULL, NULL, 0);
 }
 
+/* PyUpb_MapContainer_CheckReadonly()
+ *
+ * Checks if the container is read-only.
+ * If it is a stub, it checks if the parent message is frozen.
+ * If it is reified, it checks if the underlying map is frozen.
+ * Returns true if read-only and sets an exception, false otherwise.
+ */
+static bool PyUpb_MapContainer_CheckReadonly(PyUpb_MapContainer* self) {
+  if (PyUpb_MapContainer_IsStub(self)) {
+    if (PyUpb_Message_IsObjectFrozen(self->ptr.parent)) {
+      PyErr_SetString(PyExc_AttributeError, "Map is read-only");
+      return true;
+    }
+  } else {
+    upb_Map* map = PyUpb_MapContainer_GetIfReified(self);
+    if (map && upb_Map_IsFrozen(map)) {
+      PyErr_SetString(PyExc_AttributeError, "Map is read-only");
+      return true;
+    }
+  }
+  return false;
+}
+
 static bool PyUpb_MapContainer_Set(PyUpb_MapContainer* self, upb_Map* map,
                                    upb_MessageValue key, upb_MessageValue val,
                                    upb_Arena* arena) {
@@ -151,7 +176,9 @@ static bool PyUpb_MapContainer_Set(PyUpb_MapContainer* self, upb_Map* map,
 static int PyUpb_MapContainer_AssignSubscript(PyObject* _self, PyObject* key,
                                               PyObject* val) {
   PyUpb_MapContainer* self = (PyUpb_MapContainer*)_self;
+  if (PyUpb_MapContainer_CheckReadonly(self)) return -1;
   upb_Map* map = PyUpb_MapContainer_EnsureReified(_self);
+  if (!map) return -1;
   const upb_FieldDef* f = PyUpb_MapContainer_GetField(self);
   const upb_MessageDef* entry_m = upb_FieldDef_MessageSubDef(f);
   const upb_FieldDef* key_f = upb_MessageDef_Field(entry_m, 0);
@@ -213,7 +240,10 @@ static int PyUpb_MapContainer_Contains(PyObject* _self, PyObject* key) {
 }
 
 static PyObject* PyUpb_MapContainer_Clear(PyObject* _self, PyObject* key) {
+  PyUpb_MapContainer* self = (PyUpb_MapContainer*)_self;
+  if (PyUpb_MapContainer_CheckReadonly(self)) return NULL;
   upb_Map* map = PyUpb_MapContainer_EnsureReified(_self);
+  if (!map) return NULL;
   upb_Map_Clear(map);
   Py_RETURN_NONE;
 }

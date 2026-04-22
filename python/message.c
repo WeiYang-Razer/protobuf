@@ -373,7 +373,7 @@ err:
   return ret;
 }
 
-void PyUpb_Message_EnsureReified(PyUpb_Message* self);
+bool PyUpb_Message_EnsureReified(PyUpb_Message* self);
 
 static bool PyUpb_Message_InitMapAttribute(PyObject* _self, PyObject* name,
                                            const upb_FieldDef* f,
@@ -664,8 +664,14 @@ static void PyUpb_Message_SetField(PyUpb_Message* parent, const upb_FieldDef* f,
  * Post-condition:
  *   PyUpb_Message_IsStub(self) is false
  */
-void PyUpb_Message_EnsureReified(PyUpb_Message* self) {
-  if (!PyUpb_Message_IsStub(self)) return;
+bool PyUpb_Message_EnsureReified(PyUpb_Message* self) {
+  if (!PyUpb_Message_IsStub(self)) return true;
+
+  if (PyUpb_Message_IsObjectFrozen((PyObject*)self)) {
+    PyErr_SetString(PyExc_AttributeError, "Message is read-only");
+    return false;
+  }
+
   upb_Arena* arena = PyUpb_Arena_Get(self->arena);
 
   // This is a non-present message. We need to create a real upb_Message for
@@ -690,6 +696,7 @@ void PyUpb_Message_EnsureReified(PyUpb_Message* self) {
   // Releases ref previously owned by child->ptr.parent of our child.
   Py_DECREF(child);
   self->version++;
+  return true;
 }
 
 static void PyUpb_Message_SyncSubobjs(PyUpb_Message* self);
@@ -828,13 +835,14 @@ void PyUpb_Message_CacheDelete(PyObject* _self, const upb_FieldDef* f) {
   PyUpb_WeakMap_Delete(self->unset_subobj_map, f);
 }
 
-void PyUpb_Message_SetConcreteSubobj(PyObject* _self, const upb_FieldDef* f,
+bool PyUpb_Message_SetConcreteSubobj(PyObject* _self, const upb_FieldDef* f,
                                      upb_MessageValue subobj) {
   PyUpb_Message* self = (void*)_self;
-  PyUpb_Message_EnsureReified(self);
+  if (!PyUpb_Message_EnsureReified(self)) return false;
   PyUpb_Message_CacheDelete(_self, f);
   upb_Message_SetFieldByDef(self->ptr.msg, f, subobj,
                             PyUpb_Arena_Get(self->arena));
+  return true;
 }
 
 static void PyUpb_Message_Dealloc(PyObject* _self) {
@@ -925,14 +933,25 @@ PyObject* PyUpb_Message_GetStub(PyUpb_Message* self,
 PyObject* PyUpb_Message_GetPresentWrapper(PyUpb_Message* self,
                                           const upb_FieldDef* field) {
   assert(!PyUpb_Message_IsStub(self));
-  upb_MutableMessageValue mutval =
-      upb_Message_Mutable(self->ptr.msg, field, PyUpb_Arena_Get(self->arena));
-  if (upb_FieldDef_IsMap(field)) {
-    return PyUpb_MapContainer_GetOrCreateWrapper(mutval.map, field,
-                                                 self->arena);
+  if (PyUpb_Message_IsObjectFrozen((PyObject*)self)) {
+    upb_MessageValue val = upb_Message_GetFieldByDef(self->ptr.msg, field);
+    if (upb_FieldDef_IsMap(field)) {
+      return PyUpb_MapContainer_GetOrCreateWrapper((upb_Map*)val.map_val, field,
+                                                   self->arena);
+    } else {
+      return PyUpb_RepeatedContainer_GetOrCreateWrapper(
+          (upb_Array*)val.array_val, field, self->arena);
+    }
   } else {
-    return PyUpb_RepeatedContainer_GetOrCreateWrapper(mutval.array, field,
-                                                      self->arena);
+    upb_MutableMessageValue mutval =
+        upb_Message_Mutable(self->ptr.msg, field, PyUpb_Arena_Get(self->arena));
+    if (upb_FieldDef_IsMap(field)) {
+      return PyUpb_MapContainer_GetOrCreateWrapper(mutval.map, field,
+                                                   self->arena);
+    } else {
+      return PyUpb_RepeatedContainer_GetOrCreateWrapper(mutval.array, field,
+                                                        self->arena);
+    }
   }
 }
 
@@ -966,7 +985,10 @@ PyObject* PyUpb_Message_GetFieldValue(PyObject* _self,
   bool submsg = upb_FieldDef_IsSubMessage(field);
   bool seq = upb_FieldDef_IsRepeated(field);
 
+  bool is_frozen =
+      !PyUpb_Message_IsStub(self) && upb_Message_IsFrozen(self->ptr.msg);
   if ((PyUpb_Message_IsStub(self) && (submsg || seq)) ||
+      (is_frozen && !upb_Message_HasFieldByDef(self->ptr.msg, field)) ||
       (submsg && !seq && !upb_Message_HasFieldByDef(self->ptr.msg, field))) {
     return PyUpb_Message_GetStub(self, field);
   } else if (seq) {
@@ -980,6 +1002,10 @@ int PyUpb_Message_SetFieldValue(PyObject* _self, const upb_FieldDef* field,
                                 PyObject* value, PyObject* exc) {
   PyUpb_Message* self = (void*)_self;
   assert(value);
+  if (PyUpb_Message_IsObjectFrozen(_self)) {
+    PyErr_SetString(exc, "Message is read-only");
+    return -1;
+  }
 
   if (upb_FieldDef_IsRepeated(field)) {
     PyErr_Format(exc,
@@ -1025,6 +1051,14 @@ int PyUpb_Message_SetFieldValue(PyObject* _self, const upb_FieldDef* field,
 int PyUpb_Message_GetVersion(PyObject* _self) {
   PyUpb_Message* self = (void*)_self;
   return self->version;
+}
+
+bool PyUpb_Message_IsObjectFrozen(PyObject* _self) {
+  PyUpb_Message* self = (void*)_self;
+  while (PyUpb_Message_IsStub(self)) {
+    self = self->ptr.parent;
+  }
+  return upb_Message_IsFrozen(self->ptr.msg);
 }
 
 /*
@@ -1300,6 +1334,10 @@ PyObject* PyUpb_Message_MergeFrom(PyObject* self, PyObject* arg) {
 }
 
 static PyObject* PyUpb_Message_CopyFrom(PyObject* _self, PyObject* arg) {
+  if (PyUpb_Message_IsObjectFrozen(_self)) {
+    PyErr_SetString(PyExc_AttributeError, "Message is read-only");
+    return NULL;
+  }
   if (_self->ob_type != arg->ob_type) {
     PyErr_Format(PyExc_TypeError,
                  "Parameter to CopyFrom() must be instance of same class: "
@@ -1344,6 +1382,10 @@ static PyObject* PyUpb_Message_UnknownFields(PyObject* _self, PyObject* arg) {
 
 PyObject* PyUpb_Message_MergeFromString(PyObject* _self, PyObject* arg) {
   PyUpb_Message* self = (void*)_self;
+  if (PyUpb_Message_IsObjectFrozen(_self)) {
+    PyErr_SetString(PyExc_AttributeError, "Message is read-only");
+    return NULL;
+  }
   char* buf;
   Py_ssize_t size;
   PyObject* bytes = NULL;
@@ -1404,6 +1446,10 @@ static PyObject* PyUpb_Message_ByteSize(PyObject* self, PyObject* args) {
 }
 
 static PyObject* PyUpb_Message_Clear(PyUpb_Message* self) {
+  if (PyUpb_Message_IsObjectFrozen((PyObject*)self)) {
+    PyErr_SetString(PyExc_AttributeError, "Message is read-only");
+    return NULL;
+  }
   PyUpb_Message_EnsureReified(self);
   const upb_MessageDef* msgdef = _PyUpb_Message_GetMsgdef(self);
   PyUpb_WeakMap* subobj_map = self->unset_subobj_map;

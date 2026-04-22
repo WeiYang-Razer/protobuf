@@ -69,8 +69,10 @@ upb_Array* PyUpb_RepeatedContainer_Reify(PyObject* _self, upb_Array* arr,
   if (subobj_map) {
     PyUpb_WeakMap_DeleteIter(subobj_map, &iter);
   } else {
-    PyUpb_Message_SetConcreteSubobj(self->ptr.parent, f,
-                                    (upb_MessageValue){.array_val = arr});
+    if (!PyUpb_Message_SetConcreteSubobj(
+            self->ptr.parent, f, (upb_MessageValue){.array_val = arr})) {
+      return NULL;
+    }
   }
   PyUpb_ObjCache_Add(arr, &self->ob_base);
   Py_DECREF(self->ptr.parent);
@@ -148,6 +150,29 @@ PyObject* PyUpb_RepeatedContainer_GetOrCreateWrapper(upb_Array* arr,
   return ret;
 }
 
+/* PyUpb_RepeatedContainer_CheckReadonly()
+ *
+ * Checks if the container is read-only.
+ * If it is a stub, it checks if the parent message is frozen.
+ * If it is reified, it checks if the underlying array is frozen.
+ * Returns true if read-only and sets an exception, false otherwise.
+ */
+static bool PyUpb_RepeatedContainer_CheckReadonly(
+    PyUpb_RepeatedContainer* self) {
+  if (PyUpb_RepeatedContainer_IsStub(self)) {
+    if (PyUpb_Message_IsObjectFrozen(self->ptr.parent)) {
+      PyErr_SetString(PyExc_AttributeError, "Container is read-only");
+      return true;
+    }
+  } else {
+    if (upb_Array_IsFrozen(self->ptr.arr)) {
+      PyErr_SetString(PyExc_AttributeError, "Container is read-only");
+      return true;
+    }
+  }
+  return false;
+}
+
 static PyObject* PyUpb_RepeatedContainer_MergeFrom(PyObject* _self,
                                                    PyObject* args);
 
@@ -174,6 +199,7 @@ PyObject* PyUpb_RepeatedContainer_DeepCopy(PyObject* _self, PyObject* value) {
 PyObject* PyUpb_RepeatedContainer_Extend(PyObject* _self, PyObject* value) {
   PyUpb_RepeatedContainer* self = (PyUpb_RepeatedContainer*)_self;
   upb_Array* arr = PyUpb_RepeatedContainer_EnsureReified(_self);
+  if (!arr) return NULL;
   size_t start_size = upb_Array_Size(arr);
   PyObject* it = PyObject_GetIter(value);
   if (!it) {
@@ -410,6 +436,7 @@ static int PyUpb_RepeatedContainer_AssignSubscript(PyObject* _self,
   PyUpb_RepeatedContainer* self = (PyUpb_RepeatedContainer*)_self;
   const upb_FieldDef* f = PyUpb_RepeatedContainer_GetField(self);
   upb_Array* arr = PyUpb_RepeatedContainer_EnsureReified(_self);
+  if (!arr) return -1;
   Py_ssize_t size = arr ? upb_Array_Size(arr) : 0;
   Py_ssize_t idx, count, step;
   if (!PyUpb_IndexToRange(key, size, &idx, &count, &step)) return -1;
@@ -426,6 +453,7 @@ static PyObject* PyUpb_RepeatedContainer_Pop(PyObject* _self, PyObject* args) {
   Py_ssize_t index = -1;
   if (!PyArg_ParseTuple(args, "|n", &index)) return NULL;
   upb_Array* arr = PyUpb_RepeatedContainer_EnsureReified(_self);
+  if (!arr) return NULL;
   size_t size = upb_Array_Size(arr);
   if (index < 0) index += size;
 #if UPB_FUTURE_REMOVE_POP_CLAMP
@@ -441,6 +469,7 @@ static PyObject* PyUpb_RepeatedContainer_Pop(PyObject* _self, PyObject* args) {
 static PyObject* PyUpb_RepeatedContainer_Remove(PyObject* _self,
                                                 PyObject* value) {
   upb_Array* arr = PyUpb_RepeatedContainer_EnsureReified(_self);
+  if (!arr) return NULL;
   Py_ssize_t match_index = -1;
   Py_ssize_t n = PyUpb_RepeatedContainer_Length(_self);
   for (Py_ssize_t i = 0; i < n; ++i) {
@@ -525,6 +554,7 @@ static PyObject* PyUpb_RepeatedContainer_Sort(PyObject* pself, PyObject* args,
 
 static PyObject* PyUpb_RepeatedContainer_Reverse(PyObject* _self) {
   upb_Array* arr = PyUpb_RepeatedContainer_EnsureReified(_self);
+  if (!arr) return NULL;
   size_t n = upb_Array_Size(arr);
   size_t half = n / 2;  // Rounds down.
   for (size_t i = 0; i < half; i++) {
@@ -539,6 +569,7 @@ static PyObject* PyUpb_RepeatedContainer_Reverse(PyObject* _self) {
 
 static PyObject* PyUpb_RepeatedContainer_Clear(PyObject* _self) {
   PyUpb_RepeatedContainer* self = (PyUpb_RepeatedContainer*)_self;
+  if (PyUpb_RepeatedContainer_CheckReadonly(self)) return NULL;
   Py_ssize_t size = PyUpb_RepeatedContainer_Length(_self);
   if (size > 0) {
     upb_Array_Delete(self->ptr.arr, 0, size);
@@ -690,6 +721,7 @@ static PyObject* PyUpb_RepeatedScalarContainer_Append(PyObject* _self,
                                                       PyObject* value) {
   PyUpb_RepeatedContainer* self = (PyUpb_RepeatedContainer*)_self;
   upb_Array* arr = PyUpb_RepeatedContainer_EnsureReified(_self);
+  if (!arr) return NULL;
   upb_Arena* arena = PyUpb_Arena_Get(self->arena);
   const upb_FieldDef* f = PyUpb_RepeatedContainer_GetField(self);
   upb_MessageValue msgval;
@@ -704,6 +736,7 @@ static int PyUpb_RepeatedScalarContainer_AssignItem(PyObject* _self,
                                                     Py_ssize_t index,
                                                     PyObject* item) {
   PyUpb_RepeatedContainer* self = (PyUpb_RepeatedContainer*)_self;
+  if (PyUpb_RepeatedContainer_CheckReadonly(self)) return -1;
   upb_Array* arr = PyUpb_RepeatedContainer_GetIfReified(self);
   Py_ssize_t size = arr ? upb_Array_Size(arr) : 0;
   if (index < 0 || index >= size) {
